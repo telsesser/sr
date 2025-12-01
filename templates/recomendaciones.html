@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link
+      href="https://cdn.jsdelivr.net/npm/daisyui@5"
+      rel="stylesheet"
+      type="text/css"
+    />
+    <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
+    <link
+      href="https://cdn.jsdelivr.net/npm/daisyui@5/themes.css"
+      rel="stylesheet"
+      type="text/css"
+    />
+
+    <title>Repos recomendados para {{ user }}</title>
+  </head>
+  <body class="px-6 py-4 bg-base-200 min-h-screen">
+    <!-- Header -->
+    <div
+      class="flex flex-col gap-3 mb-4 md:flex-row md:items-center md:justify-between"
+    >
+      <!-- Usuario (izquierda) -->
+      <div class="flex items-center gap-3">
+        <img
+          src="{{ user_info['avatarUrl'] }}"
+          alt="avatar"
+          class="w-12 h-12 rounded-full object-cover"
+        />
+        <div class="flex flex-col">
+          <span class="text-sm font-semibold text-gray-800"> {{ user }} </span>
+
+          {% if user_info.get("name") %}
+          <span class="text-xs text-gray-500"> {{ user_info['name'] }} </span>
+          {% endif %}
+        </div>
+      </div>
+
+      <!-- Contadores + reset (derecha) -->
+      <div class="text-xs text-gray-700 text-left md:text-right">
+        <span class="font-semibold">{{ cant_vistos }}</span> vistos,
+        <span class="font-semibold">{{ cant_valorados }}</span> valorados
+        <span class="mx-1">·</span>
+        <a
+          href="/reset"
+          class="bg-teal-500 text-white font-semibold text-xs px-2 py-1 rounded cursor-pointer inline-block"
+        >
+          reset
+        </a>
+      </div>
+    </div>
+
+    <form method="post" action="/recomendaciones">
+      {% for section in sections if section.repos %}
+      <section class="mt-6">
+        <div
+          class="flex flex-col gap-1 mb-2 md:flex-row md:items-baseline md:justify-between"
+        >
+          <div>
+            <h2 class="text-lg font-semibold">{{ section.title }}</h2>
+            {% if section.subtitle %}
+            <p class="text-xs text-gray-500">{{ section.subtitle }}</p>
+            {% endif %}
+          </div>
+        </div>
+
+        <!-- Grid de tarjetas de esta sección -->
+        <div class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+          {% for repo in section.repos %}
+          <div
+            class="card bg-base-100 shadow-sm border border-base-300 flex flex-col"
+          >
+            <div class="card-body gap-3">
+              <!-- Header: nombre + “avatar” simple -->
+              <div class="flex items-start gap-3">
+                <div
+                  class="flex items-center justify-center w-10 h-10 rounded-full bg-teal-100 text-teal-700 font-bold text-lg flex-none"
+                >
+                  {{ repo.repo[0]|upper }}
+                </div>
+                <div class="flex-1">
+                  <h2 class="card-title text-base font-semibold">
+                    <a
+                      href="/recomendaciones/{{ repo.id_repo }}"
+                      class="link link-hover"
+                    >
+                      {{ repo.repo }}
+                    </a>
+                  </h2>
+                  <p class="text-xs text-gray-500">
+                    ID: {{ repo.id_repo }} {% if repo.created_at %} · Creado: {{
+                    repo.created_at | tsfmt }}{% endif %} {% if repo.updated_at
+                    %} · Actualizado: {{ repo.updated_at | tsfmt }}{% endif %}
+                  </p>
+
+                  {% if repo.main_language %}
+                  <div class="mt-1 flex items-center gap-2">
+                    {% if repo.main_language_logo_url %}
+                    <img
+                      src="{{ repo.main_language_logo_url }}"
+                      alt="{{ repo.main_language }} logo"
+                      class="w-5 h-5 rounded-sm shadow-sm"
+                    />
+                    {% endif %}
+                    <span class="text-xs text-gray-700 font-medium">
+                      {{ repo.main_language }}
+                    </span>
+                  </div>
+                  {% endif %} {# Topics visuales debajo del lenguaje, solo los
+                  primeros 4 #} {% if repo.topics %} {% set topics =
+                  repo.topics.split(',') %}
+                  <div class="mt-1 flex flex-wrap gap-1">
+                    {# --- Primer topic destacado --- #} {% if topics[0] %}
+                    <span
+                      class="badge badge-sm px-2 py-1 flex items-center gap-1 bg-teal-200 text-teal-900 font-semibold border border-teal-400 shadow-sm"
+                    >
+                      🔥
+                      <span class="text-[11px]">{{ topics[0] }}</span>
+                    </span>
+                    {% endif %} {# --- Siguientes 3 tópicos más suaves --- #} {%
+                    for topic in topics[1:4] if topic %}
+                    <span
+                      class="badge badge-outline badge-sm px-2 py-1 flex items-center gap-1 bg-base-200"
+                    >
+                      <span class="text-[10px] text-gray-400">#</span>
+                      <span class="text-[11px] truncate max-w-[7rem]"
+                        >{{ topic }}</span
+                      >
+                    </span>
+                    {% endfor %}
+                  </div>
+                  {% endif %}
+                </div>
+              </div>
+
+              <!-- Descripción / about -->
+              {% if repo.about %}
+              <p class="text-xs text-gray-700 leading-snug">
+                {{ repo.about|truncate(220) }}
+              </p>
+              {% endif %}
+
+              <!-- Métricas principales -->
+              <div class="mt-2 grid grid-cols-4 gap-2 text-center text-xs">
+                <div class="flex flex-col items-center">
+                  <span class="font-semibold">{{ repo.stars }}</span>
+                  <span class="text-[11px] text-gray-500">Stars</span>
+                </div>
+                <div class="flex flex-col items-center">
+                  <span class="font-semibold">{{ repo.forks }}</span>
+                  <span class="text-[11px] text-gray-500">Forks</span>
+                </div>
+                <div class="flex flex-col items-center">
+                  <span class="font-semibold">{{ repo.open_issues }}</span>
+                  <span class="text-[11px] text-gray-500">Issues abiertos</span>
+                </div>
+                <div class="flex flex-col items-center">
+                  <span class="font-semibold">{{ repo.watchers }}</span>
+                  <span class="text-[11px] text-gray-500">Watchers</span>
+                </div>
+              </div>
+
+              <!-- Controles de valoración -->
+              <div class="mt-3 border-t pt-2">
+                <p class="text-[11px] text-gray-500 mb-1">
+                  ¿Qué te imaginas haciendo con este repo?
+                </p>
+                <div class="flex flex-wrap gap-2">
+                  <!-- Star -->
+                  <label class="cursor-pointer">
+                    <input
+                      type="checkbox"
+                      class="hidden peer"
+                      name="star_{{ repo.id_repo }}"
+                      value="1"
+                    />
+                    <div
+                      class="px-2 py-1 text-xs rounded-full border border-gray-300 flex items-center gap-1 peer-checked:bg-yellow-400 peer-checked:text-black peer-checked:border-yellow-500 transition"
+                    >
+                      ⭐
+                      <span>Star</span>
+                    </div>
+                  </label>
+
+                  <!-- Issue -->
+                  <label class="cursor-pointer">
+                    <input
+                      type="checkbox"
+                      class="hidden peer"
+                      name="issue_{{ repo.id_repo }}"
+                      value="1"
+                    />
+                    <div
+                      class="px-2 py-1 text-xs rounded-full border border-gray-300 flex items-center gap-1 peer-checked:bg-red-400 peer-checked:text-white peer-checked:border-red-500 transition"
+                    >
+                      🐞
+                      <span>Issue</span>
+                    </div>
+                  </label>
+
+                  <!-- Fork -->
+                  <label class="cursor-pointer">
+                    <input
+                      type="checkbox"
+                      class="hidden peer"
+                      name="fork_{{ repo.id_repo }}"
+                      value="1"
+                    />
+                    <div
+                      class="px-2 py-1 text-xs rounded-full border border-gray-300 flex items-center gap-1 peer-checked:bg-indigo-400 peer-checked:text-white peer-checked:border-indigo-500 transition"
+                    >
+                      🍴
+                      <span>Fork</span>
+                    </div>
+                  </label>
+
+                  <!-- Contributor -->
+                  <label class="cursor-pointer">
+                    <input
+                      type="checkbox"
+                      class="hidden peer"
+                      name="contrib_{{ repo.id_repo }}"
+                      value="1"
+                    />
+                    <div
+                      class="px-2 py-1 text-xs rounded-full border border-gray-300 flex items-center gap-1 peer-checked:bg-emerald-400 peer-checked:text-white peer-checked:border-emerald-500 transition"
+                    >
+                      🤝
+                      <span>Contribuir</span>
+                    </div>
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
+          {% endfor %}
+        </div>
+      </section>
+      {% endfor %}
+
+      <!-- Botón final -->
+      <div class="flex justify-end mt-4">
+        <input
+          type="submit"
+          class="bg-teal-500 text-white font-semibold px-4 py-2 rounded cursor-pointer shadow-sm hover:bg-teal-600"
+          value="Guardar y ver más recomendaciones"
+        />
+      </div>
+    </form>
+  </body>
+</html>

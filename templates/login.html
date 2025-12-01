@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <title>Ingreso</title>
+</head>
+<body class="px-12 py-4 bg-gray-50">
+
+  <form method="post" class="w-96 border shadow-xl mx-auto mt-12 p-6 bg-white rounded-lg relative" id="loginForm">
+    <h2 class="mb-4 text-xl font-bold">Entrar al sistema</h2>
+
+    {% if error %}
+      <div class="mb-4 p-3 text-red-700 bg-red-100 border border-red-300 rounded">
+        {{ error }}
+      </div>
+    {% endif %}
+
+    <div class="mb-4">
+      <label class="block text-sm font-medium mb-1">
+        Usuario de GitHub:
+      </label>
+      <input type="text" name="user" minlength="4" maxlength="30" required
+             class="w-full p-2 border rounded focus:outline-none focus:ring-2 focus:ring-teal-500" />
+    </div>
+
+    <div class="flex justify-end">
+      <button type="submit"
+              class="border bg-teal-500 hover:bg-teal-600 text-white text-lg font-bold px-4 py-2 rounded shadow">
+        Entrar
+      </button>
+    </div>
+  </form>
+
+  <!-- Overlay de carga -->
+  <div id="loadingOverlay" class="hidden fixed inset-0 bg-black bg-opacity-40 flex items-center justify-center z-50">
+    <div class="bg-white p-6 rounded-lg shadow-lg flex flex-col items-center">
+      <svg class="animate-spin h-8 w-8 text-teal-500 mb-3" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+        <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4l3-3-3-3v4a8 8 0 00-8 8h4z"></path>
+      </svg>
+      <p class="text-gray-700 font-medium">Cargando usuario...</p>
+    </div>
+  </div>
+
+  <script>
+    const form = document.getElementById("loginForm");
+    const overlay = document.getElementById("loadingOverlay");
+
+    form.addEventListener("submit", () => {
+      overlay.classList.remove("hidden");
+    });
+  </script>
+</body>
+</html>
