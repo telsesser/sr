@@ -1,6 +1,7 @@
 import sqlite3
 import os
 import logging
+import zlib
 from typing import List, Dict, Tuple
 import requests
 import json
@@ -54,6 +55,46 @@ def sql_select(query, params=None):
     return ret
 
 
+def ensure_tables():
+    conn = sqlite3.connect(DATABASE_FILE)
+    cur = conn.cursor()
+
+    cur.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS stargazers (
+            id_user INTEGER NOT NULL,
+            id_repo INTEGER NOT NULL,
+            PRIMARY KEY(id_user, id_repo)
+        );
+
+        CREATE TABLE IF NOT EXISTS forks (
+            id_user INTEGER NOT NULL,
+            id_repo INTEGER NOT NULL,
+            id_fork INTEGER NOT NULL,
+            PRIMARY KEY(id_user, id_repo, id_fork)
+        );
+
+        CREATE TABLE IF NOT EXISTS contributors (
+            id_user INTEGER NOT NULL,
+            id_repo INTEGER NOT NULL,
+            commits INTEGER DEFAULT 0,
+            PRIMARY KEY(id_user, id_repo)
+        );
+
+        CREATE TABLE IF NOT EXISTS issues (
+            id_user INTEGER NOT NULL,
+            id_repo INTEGER NOT NULL,
+            timestamp TEXT NOT NULL,
+            PRIMARY KEY(id_user, id_repo, timestamp)
+        );
+        """
+    )
+
+    conn.commit()
+    conn.close()
+
+
+ensure_tables()
 # FUNCIONES API GitHub
 
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")
@@ -109,115 +150,172 @@ def get_paginated(url, params=None):
     return results
 
 
-def github_graphql(query: str, variables: Dict = None) -> Dict:
-    """Ejecuta una consulta GraphQL en la API de GitHub"""
+import requests
+from typing import Dict, Tuple
+
+
+def github_graphql(query: str, variables: Dict = None) -> Tuple[Dict, Dict]:
+    """Ejecuta una consulta GraphQL en la API de GitHub.
+    Si el usuario no existe (NOT_FOUND), devuelve data con user=None en vez de tirar error.
+    """
     headers = {
         "Authorization": f"Bearer {GITHUB_TOKEN}",
         "Content-Type": "application/json",
     }
     resp = requests.post(
-        GRAPHQL_URL, json={"query": query, "variables": variables}, headers=headers
+        GRAPHQL_URL,
+        json={"query": query, "variables": variables},
+        headers=headers,
+        timeout=20,
     )
-    print(resp.text)
 
-    # Extraer info de rate limit (si existe)
     ratelimit = {
         "limit": resp.headers.get("X-RateLimit-Limit"),
         "remaining": resp.headers.get("X-RateLimit-Remaining"),
         "reset": resp.headers.get("X-RateLimit-Reset"),
     }
 
-    if resp.status_code == 200:
-        data = resp.json()
-        if "errors" in data:
-            raise Exception(f"GraphQL error: {data['errors']}")
-        return data["data"], ratelimit
-    else:
+    if resp.status_code != 200:
         raise Exception(f"Error {resp.status_code}: {resp.text}")
+
+    payload = resp.json()
+    data = payload.get("data", {})
+    errors = payload.get("errors", [])
+
+    if errors:
+        # Detectar el caso típico de "usuario no existe"
+        messages = " ".join(str(e.get("message", "")) for e in errors)
+        types = {e.get("type") for e in errors if isinstance(e, dict)}
+
+        es_not_found = "Could not resolve to a User" in messages or "NOT_FOUND" in types
+
+        if es_not_found:
+            # Normalizamos a `user = None` y no levantamos excepción
+            if data is None:
+                data = {}
+            if "user" not in data:
+                data["user"] = None
+            return data, ratelimit
+
+        # Para otros errores, sí rompemos
+        raise Exception(f"GraphQL error: {errors}")
+
+    return data, ratelimit
+
+
+def _fake_user_id(login: str) -> int:
+    """ID sintético negativo, determinístico por login y sin colisión con IDs reales."""
+    return -int(zlib.crc32(login.encode("utf-8")))
+
+
+def _fake_user_graphql(login: str, fake_id: int) -> Dict:
+    """Estructura GraphQL mínima para no romper el flujo de la app."""
+    return {
+        "user": {
+            "login": login,
+            "name": f"{login} (placeholder)",
+            "bio": "Synthetic user placeholder — not found on GitHub.",
+            "avatarUrl": f"https://avatars.githubusercontent.com/u/{abs(fake_id)}?v=4",
+            "company": None,
+            "location": None,
+            "websiteUrl": None,
+            # GitHub GraphQL usa un Node ID opaco (string). Devolvemos uno marcando que es fake.
+            "id": f"FAKE_USER:{fake_id}",
+            "repositories": {"nodes": []},
+            "starredRepositories": {"nodes": []},
+        }
+    }
 
 
 def get_user_rest_id(login: str, token: str) -> int:
     r = requests.get(
         f"https://api.github.com/users/{login}",
-        headers={"Authorization": f"Bearer {token}"},
+        headers={"Authorization": f"Bearer {token}"} if token else {},
+        timeout=20,
     )
+    if r.status_code in (404, 410):
+        # No existe → ID sintético
+        fid = _fake_user_id(login)
+        logging.warning(
+            f"Usuario '{login}' no existe en GitHub. Usando ID sintético {fid}."
+        )
+        return fid
+
     r.raise_for_status()
-    return r.json()["id"]
+    return int(r.json()["id"])
 
 
 def process_single_user(
     user: str, get_data: bool
 ) -> Tuple[Dict, List[Dict], List[Dict]]:
-    """Procesa un usuario: perfil, starred repos y repos propios usando GraphQL"""
+    """Procesa un usuario: si no existe en GitHub, usa datos sintéticos."""
     logging.info(f"👤 Procesando usuario: {user}")
     data = None
+
     if get_data:
         query = """
         query($login: String!) {
-        user(login: $login) {
+          user(login: $login) {
             login
             name
             bio
             avatarUrl
             company
             location
-            websiteUrl  
+            websiteUrl
             id
             repositories(first: 100, orderBy: {field: STARGAZERS, direction: DESC}) {
-            nodes {
+              nodes {
                 name
                 description
                 stargazerCount
                 url
                 updatedAt
                 languages(first: 5, orderBy: {field: SIZE, direction: DESC}) {
-                nodes {
-                    name
+                  nodes { name }
                 }
-                }
-            }
+              }
             }
             starredRepositories(first: 100, orderBy: {field: STARRED_AT, direction: DESC}) {
-            nodes {
+              nodes {
                 nameWithOwner
                 description
                 stargazerCount
                 url
                 languages(first: 5, orderBy: {field: SIZE, direction: DESC}) {
-                nodes {
-                    name
+                  nodes { name }
                 }
-                }
+              }
             }
-            }
-        }
+          }
         }
         """
-
         data, ratelimit = github_graphql(query, variables={"login": user})
-        if "errors" in data:
-            print(data["errors"])
+        # Si hay errores distintos a "no existe", propagamos
+        if "errors" in data and data.get("user"):
             raise Exception(data["errors"])
-        if not data["user"]:
-            raise Exception("Not Found")
+
+        if not data.get("user"):
+            # No existe en GraphQL → construir placeholder coherente
+            fid = get_user_rest_id(user, GITHUB_TOKEN)
+            data = _fake_user_graphql(user, fid)
 
     id_user = crear_usuario(user)
-
-    return data, id_user
+    return data, id_user  # mantiene tu interfaz actual
 
 
 def crear_usuario(user: str):
-    # 1) existe ya?
+    # 1) ¿ya existe?
     row = sql_select("SELECT id_user FROM users WHERE user = ?", [user])
     if row:
         return [i["id_user"] for i in row][0]
 
-    # 2) no existe → saco id original REST
+    # 2) no existe → obtener REST id (real o sintético)
     rest_id = get_user_rest_id(user, GITHUB_TOKEN)
 
-    # 3) inserto
+    # 3) insertar (si tu tabla sólo tiene id_user y user)
     sql_execute(
-        "INSERT INTO users(id_user,user) VALUES (?,?) ON CONFLICT DO NOTHING;",
+        "INSERT INTO users(id_user, user) VALUES (?, ?) ON CONFLICT DO NOTHING;",
         [rest_id, user],
     )
     return rest_id
