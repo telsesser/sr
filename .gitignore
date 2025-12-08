@@ -219,3 +219,4 @@ __marimo__/
 *.npy
 *.zip
 *.pkl
+!state_t.db
