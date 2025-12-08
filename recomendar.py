@@ -1,9 +1,7 @@
 import sqlite3
 import os
-import random
 import logging
-from typing import List, Dict, Optional, Tuple, AsyncGenerator
-import traceback
+from typing import List, Dict, Tuple
 import requests
 import json
 import metricas
@@ -13,27 +11,21 @@ import emoji
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import sys
-
-
 import numpy as np
 from sklearn.model_selection import KFold
+import emoji
+import time
+import pandas as pd
+from scipy.sparse import coo_matrix, save_npz, load_npz
+import pickle
+from implicit.als import AlternatingLeastSquares
 
-
-# DATABASE_FILE = os.path.dirname(os.path.abspath("__file__")) + "/datos/qll.db"
-# DATABASE_FILE = os.path.dirname(__file__) + "/datos/state.db"
-DATABASE_FILE = os.path.dirname(__file__) + "/datos/state_t.db"
-
-###
 
 load_dotenv(os.path.dirname(__file__) + ".env")
-GITHUB_TOKEN = "xxx"
-
-HEADERS = {"Authorization": f"Bearer {GITHUB_TOKEN}"}
 
 
-# Definimos la URL de la api
-BASE_URL = "https://api.github.com"
-GRAPHQL_URL = "https://api.github.com/graphql"
+# Funciones DB
+DATABASE_FILE = os.path.dirname(__file__) + "/datos/state_t.db"
 
 
 def sql_execute(query, params=None):
@@ -62,7 +54,14 @@ def sql_select(query, params=None):
     return ret
 
 
-###
+# FUNCIONES API GitHub
+
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")
+HEADERS = {"Authorization": f"Bearer {GITHUB_TOKEN}"}
+BASE_URL = "https://api.github.com"
+GRAPHQL_URL = "https://api.github.com/graphql"
+
+
 def github_request(url, params=None):
     resp = requests.get(url, headers=HEADERS, params=params)
     print(resp.url)
@@ -228,6 +227,7 @@ def check_user(user):
     return process_single_user(user)
 
 
+# QUERIES DB
 def insertar_stars(id_user, id_repo):
     query = f"INSERT INTO stargazers(id_user, id_repo) VALUES (?, ?) ON CONFLICT DO NOTHING;"  # si el rating existia lo actualizo
     sql_execute(query, [id_user, id_repo])
@@ -382,9 +382,6 @@ def repos_no_interactuados(id_user, repos_interactuados):
     return [i["id_repo"] for i in repos]
 
 
-import emoji
-
-
 LANG_DEVICON_SLUGS = {
     "Python": "python",
     "JavaScript": "javascript",
@@ -493,376 +490,7 @@ def get_repo_readme(id_repo: int) -> str | None:
     return rows[0]["readme"]
 
 
-###
-
-
-def init():
-    print("BEGIN: índices base")
-    import sqlite3, itertools, collections, time
-
-    if True:
-        # 1) Índices mínimos (si no están)
-        print("INDEX: base")
-        sql_execute(
-            "CREATE INDEX IF NOT EXISTS idx_stgz_user_repo ON stargazers(id_user, id_repo);"
-        )
-        sql_execute(
-            "CREATE INDEX IF NOT EXISTS idx_forks_user_repo  ON forks(id_user, id_repo);"
-        )
-        sql_execute(
-            "CREATE INDEX IF NOT EXISTS idx_issues_user_repo ON issues(id_user, id_repo);"
-        )
-        sql_execute(
-            "CREATE INDEX IF NOT EXISTS idx_contr_user_repo  ON contributors(id_user, id_repo);"
-        )
-
-        # 2) Tabla auxiliar compacta user->repos (distintos)
-        print("AUX: aux_user_repos")
-        sql_execute("DROP TABLE IF EXISTS aux_user_repos;")
-        sql_execute(
-            """
-            CREATE TABLE aux_user_repos AS
-            SELECT DISTINCT id_user, id_repo
-            FROM stargazers
-            ORDER BY id_user, id_repo;
-        """
-        )
-        sql_execute(
-            "CREATE INDEX IF NOT EXISTS idx_aux_ur_user ON aux_user_repos(id_user);"
-        )
-
-        # 3) Contar co-stars en memoria por usuario y escribir resultado
-        print("BUILD: pares_de_repos en memoria")
-        t0 = time.time()
-        conn = sqlite3.connect(DATABASE_FILE)
-        cur = conn.cursor()
-
-        # stream ordenado por usuario para no cargar todo en RAM
-        cur.execute(
-            "SELECT id_user, id_repo FROM aux_user_repos ORDER BY id_user, id_repo;"
-        )
-
-        pair_counter = collections.Counter()
-        curr_user = None
-        bucket = []
-
-        processed_users = 0
-        for id_user, id_repo in cur:
-            if curr_user is None:
-                curr_user = id_user
-            if id_user != curr_user:
-                # procesa usuario anterior
-                if bucket:
-                    r = bucket  # ya viene ordenado y sin duplicados por SELECT
-                    pair_counter.update(itertools.combinations(r, 2))
-                bucket = []
-                curr_user = id_user
-                processed_users += 1
-                if processed_users % 10000 == 0:
-                    print(
-                        f"  users procesados: {processed_users:,} | pares únicos: {len(pair_counter):,}"
-                    )
-
-            bucket.append(id_repo)
-
-        # flush final
-        if bucket:
-            pair_counter.update(itertools.combinations(bucket, 2))
-
-        print(
-            f"DONE stream. users≈{processed_users:,}, pares únicos={len(pair_counter):,}, t={time.time()-t0:.1f}s"
-        )
-
-        # 4) Filtrar por umbral y escribir a SQLite por lotes
-        THRESH = 5
-        print(f"FILTER & WRITE: count_stars > {THRESH}")
-        conn.execute("DROP TABLE IF EXISTS pares_de_repos;")
-        conn.execute(
-            """
-            CREATE TABLE pares_de_repos (
-                id_repo_1 INTEGER NOT NULL,
-                id_repo_2 INTEGER NOT NULL,
-                count_stars INTEGER NOT NULL,
-                count_forked INTEGER NOT NULL DEFAULT 0,
-                count_issues INTEGER NOT NULL DEFAULT 0,
-                count_contributors INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY (id_repo_1, id_repo_2)
-            );
-        """
-        )
-        insert_sql = "INSERT INTO pares_de_repos (id_repo_1, id_repo_2, count_stars) VALUES (?, ?, ?);"
-
-        batch = []
-        written = 0
-        for (a, b), c in pair_counter.items():
-            if c > THRESH:
-                batch.append((a, b, int(c)))
-                if len(batch) >= 100_000:
-                    conn.executemany(insert_sql, batch)
-                    conn.commit()
-                    written += len(batch)
-                    print(f"  escritos: {written:,}")
-                    batch.clear()
-        if batch:
-            conn.executemany(insert_sql, batch)
-            conn.commit()
-            written += len(batch)
-            batch.clear()
-
-        print(f"TOTAL escritos: {written:,}")
-
-        # 5) Índices para consultas posteriores
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_pares_repo1 ON pares_de_repos(id_repo_1);"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_pares_repo2 ON pares_de_repos(id_repo_2);"
-        )
-        conn.commit()
-        cur.close()
-        conn.close()
-
-        # 6) Resto de tu pipeline (forks/issues/contributors, etc.) puede reutilizar la tabla ya creada:
-        print("UPDATE: count_forked desde forks")
-        sql_execute(
-            """
-        WITH fp AS (
-        SELECT f1.id_repo AS id_repo_1,
-                f2.id_repo AS id_repo_2,
-                COUNT(DISTINCT f1.id_user) AS c
-        FROM forks f1
-        JOIN forks f2 ON f1.id_user = f2.id_user AND f1.id_repo < f2.id_repo
-        GROUP BY 1,2
-        )
-        UPDATE pares_de_repos
-        SET count_forked = COALESCE((
-        SELECT c FROM fp
-        WHERE fp.id_repo_1 = pares_de_repos.id_repo_1
-            AND fp.id_repo_2 = pares_de_repos.id_repo_2
-        ), 0);
-        """
-        )
-
-        print("UPDATE: count_issues")
-        sql_execute(
-            """
-        WITH ip AS (
-        SELECT i1.id_repo AS id_repo_1,
-                i2.id_repo AS id_repo_2,
-                COUNT(DISTINCT i1.id_user) AS c
-        FROM issues i1
-        JOIN issues i2 ON i1.id_user = i2.id_user AND i1.id_repo < i2.id_repo
-        GROUP BY 1,2
-        )
-        UPDATE pares_de_repos
-        SET count_issues = COALESCE((
-        SELECT c FROM ip
-        WHERE ip.id_repo_1 = pares_de_repos.id_repo_1
-            AND ip.id_repo_2 = pares_de_repos.id_repo_2
-        ), 0);
-        """
-        )
-
-        print("UPDATE: count_contributors")
-        sql_execute(
-            """
-        WITH cp AS (
-        SELECT c1.id_repo AS id_repo_1,
-                c2.id_repo AS id_repo_2,
-                COUNT(DISTINCT c1.id_user) AS c
-        FROM contributors c1
-        JOIN contributors c2 ON c1.id_user = c2.id_user AND c1.id_repo < c2.id_repo
-        GROUP BY 1,2
-        )
-        UPDATE pares_de_repos
-        SET count_contributors = COALESCE((
-        SELECT c FROM cp
-        WHERE cp.id_repo_1 = pares_de_repos.id_repo_1
-            AND cp.id_repo_2 = pares_de_repos.id_repo_2
-        ), 0);
-        """
-        )
-
-        print("OK: pares_de_repos generada en memoria y persistida")
-
-        # ---------- lenguaje dominante ----------
-        print("ALTER: repos.id_language_dominant")
-
-        print("UPDATE: repos.id_language_dominant")
-        sql_execute(
-            """
-            UPDATE repos
-            SET id_language_dominant = (
-                SELECT rl.id_language
-                FROM repo_languages rl
-                WHERE rl.id_repo = repos.id_repo
-                ORDER BY rl.bytes DESC, rl.id_language ASC
-                LIMIT 1
-            );
-        """
-        )
-
-        # ---------- split de topics una sola vez ----------
-        print("AUX: aux_topic_split")
-        sql_execute("DROP TABLE IF EXISTS aux_topic_split;")
-        sql_execute(
-            """
-            CREATE TABLE aux_topic_split AS
-            WITH RECURSIVE s(id_repo, str, topic) AS (
-                SELECT id_repo, TRIM(COALESCE(topics,'') || ','), NULL
-                FROM repos
-                WHERE topics IS NOT NULL AND LENGTH(TRIM(topics)) > 0
-            UNION ALL
-                SELECT
-                id_repo,
-                CASE WHEN INSTR(str, ',') > 0 THEN SUBSTR(str, INSTR(str, ',') + 1) ELSE '' END,
-                TRIM(CASE WHEN INSTR(str, ',') > 0 THEN SUBSTR(str, 1, INSTR(str, ',') - 1) ELSE str END)
-                FROM s
-                WHERE str <> ''
-            )
-            SELECT id_repo, LOWER(topic) AS name
-            FROM s
-            WHERE topic IS NOT NULL AND topic <> '';
-        """
-        )
-        sql_execute(
-            "CREATE INDEX IF NOT EXISTS idx_aux_topics_name ON aux_topic_split(name);"
-        )
-        sql_execute(
-            "CREATE INDEX IF NOT EXISTS idx_aux_topics_repo ON aux_topic_split(id_repo);"
-        )
-
-        print("CREATE: topics y repo_topics")
-        sql_execute(
-            """
-            CREATE TABLE IF NOT EXISTS topics (
-                id_topic INTEGER PRIMARY KEY,
-                name   TEXT NOT NULL UNIQUE
-            );
-        """
-        )
-        sql_execute(
-            """
-            CREATE TABLE IF NOT EXISTS repo_topics (
-                id_repo INTEGER NOT NULL,
-                id_topic  INTEGER NOT NULL,
-                PRIMARY KEY (id_repo, id_topic)
-            );
-        """
-        )
-        sql_execute("CREATE INDEX IF NOT EXISTS idx_topics_name ON topics(name);")
-        sql_execute(
-            "CREATE INDEX IF NOT EXISTS idx_repo_topics_repo ON repo_topics(id_repo);"
-        )
-
-        print("UPSERT: topics")
-        sql_execute(
-            """
-            INSERT INTO topics(name)
-            SELECT DISTINCT name
-            FROM aux_topic_split
-            WHERE name <> ''
-            ON CONFLICT(name) DO NOTHING;
-        """
-        )
-
-        print("UPSERT: repo_topics")
-        sql_execute(
-            """
-            INSERT OR IGNORE INTO repo_topics(id_repo, id_topic)
-            SELECT ts.id_repo, t.id_topic
-            FROM aux_topic_split ts
-            JOIN topics t ON t.name = ts.name;
-        """
-        )
-
-        # ---------- repos_vistos ----------
-        print("CREATE: repos_vistos + índices")
-        sql_execute(
-            """
-            CREATE TABLE IF NOT EXISTS repos_vistos (
-                id_repo INTEGER NOT NULL,
-                id_user INTEGER NOT NULL,
-                PRIMARY KEY(id_repo, id_user)
-            );
-        """
-        )
-        sql_execute(
-            "CREATE INDEX IF NOT EXISTS idx_repos_vistos_repo ON repos_vistos(id_repo);"
-        )
-        sql_execute(
-            "CREATE INDEX IF NOT EXISTS idx_repos_vistos_user ON repos_vistos(id_user);"
-        )
-
-        # ---------- cleanup auxiliares ----------
-        print("CLEANUP: auxiliares")
-        sql_execute("DROP TABLE IF EXISTS aux_user_repos;")
-        sql_execute("DROP TABLE IF EXISTS aux_forks_pairs;")
-        sql_execute("DROP TABLE IF EXISTS aux_issues_pairs;")
-        sql_execute("DROP TABLE IF EXISTS aux_contributors_pairs;")
-        sql_execute("DROP TABLE IF EXISTS aux_topic_split;")
-
-        print("DONE")
-    print("TOP10: por repo")
-    sql_execute("DROP TABLE IF EXISTS top10_por_repo;")
-    sql_execute(
-        """
-    CREATE TABLE top10_por_repo AS
-    WITH edges AS (
-    SELECT id_repo_1 AS rep, id_repo_2 AS nbr, count_forked, count_stars FROM pares_de_repos
-    UNION ALL
-    SELECT id_repo_2 AS rep, id_repo_1 AS nbr, count_forked, count_stars FROM pares_de_repos
-    ),
-    scored AS (
-    SELECT rep, nbr, count_forked, count_stars,
-            SUM(CASE WHEN count_forked > 0 THEN 1 ELSE 0 END)
-            OVER (PARTITION BY rep) AS rep_has_forks
-    FROM edges
-    ),
-    ranked AS (
-    SELECT rep, nbr, count_forked, count_stars, rep_has_forks,
-            ROW_NUMBER() OVER (
-            PARTITION BY rep
-            ORDER BY
-                CASE WHEN rep_has_forks > 0 THEN count_forked END DESC,
-                count_stars DESC,
-                nbr ASC
-            ) AS rn
-    FROM scored
-    )
-    SELECT rep, nbr, count_forked, count_stars
-    FROM ranked
-    WHERE rn <= 10;
-    """
-    )
-    sql_execute("CREATE INDEX IF NOT EXISTS idx_top10_rep ON top10_por_repo(rep);")
-    sql_execute("CREATE INDEX IF NOT EXISTS idx_top10_nbr ON top10_por_repo(nbr);")
-
-    print("TOP10: tabla final no dirigida")
-    sql_execute("DROP TABLE IF EXISTS pares_top10;")
-    sql_execute(
-        """
-    CREATE TABLE pares_top10 AS
-    SELECT
-    CASE WHEN rep < nbr THEN rep ELSE nbr END AS id_repo_1,
-    CASE WHEN rep < nbr THEN nbr ELSE rep END AS id_repo_2,
-    MAX(count_forked) AS count_forked,
-    MAX(count_stars)  AS count_stars
-    FROM top10_por_repo
-    GROUP BY 1,2;
-    """
-    )
-    sql_execute(
-        "CREATE UNIQUE INDEX IF NOT EXISTS ux_pares_top10 ON pares_top10(id_repo_1, id_repo_2);"
-    )
-    sql_execute(
-        "CREATE INDEX IF NOT EXISTS idx_pares_top10_r1 ON pares_top10(id_repo_1);"
-    )
-    sql_execute(
-        "CREATE INDEX IF NOT EXISTS idx_pares_top10_r2 ON pares_top10(id_repo_2);"
-    )
-
-    return
+# RECOMENDADORES
 
 
 def recomendador_azar(id_user, repos_vistos, N=9):
@@ -1309,44 +937,6 @@ def armar_tabla_ratings():
     )
 
 
-def entrenar_surprise(path_surprise="surprise_model_base.pkl"):
-    from surprise import Dataset, Reader, SVD, prediction_algorithms
-    from surprise.model_selection import cross_validate, train_test_split
-    import pandas as pd
-
-    reader = Reader(rating_scale=(1, 10))
-    rows = sql_select("SELECT id_user, id_repo, raw_score_int FROM user_repo_ratings;")
-
-    df = pd.DataFrame(rows, columns=["user", "item", "raw_score_int"])
-    data = Dataset.load_from_df(df[["user", "item", "raw_score_int"]], reader)
-    del rows
-    del df
-    algo = prediction_algorithms.baseline_only.BaselineOnly(verbose=True)
-
-    cross_validate(algo, data, measures=["RMSE", "MAE"], cv=3, verbose=True)
-
-    # Entrenar en todo el dataset
-    trainset = data.build_full_trainset()
-    # algo = SVD()
-
-    algo.fit(trainset)
-
-    # Predecir rating user–repo
-    uid = 43809577  # id_user
-    iid = 17371412  # id_repo
-    pred = algo.predict(uid, iid)
-
-    print(pred.est)
-    # guardar modelo + trainset
-    bundle = {"algo": algo, "trainset": trainset}
-
-    with open(path_surprise, "wb") as f:
-        pickle.dump(bundle, f)
-
-
-import numpy as np
-
-
 def recomendador_als(
     id_user,
     repos_relevantes,  # no lo usamos, pero mantengo firma
@@ -1388,71 +978,6 @@ def recomendador_als(
 
     # Ordenar por score ya viene ordenado de mayor a menor
     rec_repos = [idx_to_repo[i] for i in item_indices]
-    return rec_repos
-
-
-import numpy as np
-
-
-def recomendador_surprise_svd_fast(
-    id_user,
-    repos_relevantes,  # no se usa, se mantiene por compatibilidad
-    repos_candidatos,  # lista de id_repo candidatos (raw IDs)
-    N,
-    svd_model,  # modelo Surprise SVD ya entrenado
-):
-    """
-    Versión rápida usando factores latentes de SVD.
-    Calcula los scores para todos los candidatos en un solo producto matricial.
-    """
-
-    if not repos_candidatos:
-        return []
-
-    trainset = svd_model.trainset
-
-    # 1) Si el usuario no está en el trainset → fallback sencillo
-    try:
-        uid_inner = trainset.to_inner_uid(str(id_user))
-    except ValueError:
-        # fallback: por ejemplo, devolver los más populares entre candidatos
-        # o simplemente los primeros N
-        return repos_candidatos[:N]
-
-    # 2) Convertir candidatos raw_id → inner_id (solo los conocidos por el modelo)
-    candidatos_inner = []
-    candidatos_raw_filtrados = []
-    for rid in repos_candidatos:
-        try:
-            iid_inner = trainset.to_inner_iid(str(rid))
-        except ValueError:
-            continue  # item no visto en el entrenamiento
-        candidatos_inner.append(iid_inner)
-        candidatos_raw_filtrados.append(rid)
-
-    if not candidatos_inner:
-        return []
-
-    candidatos_inner = np.array(candidatos_inner, dtype=np.int64)
-
-    # 3) Obtener factores latentes
-    # pu: matriz (n_users, k)  ; qi: (n_items, k)
-    pu = svd_model.pu[uid_inner]  # shape (k,)
-    qi = svd_model.qi[candidatos_inner, :]  # shape (num_cand, k)
-
-    # 4) Score = producto punto entre pu y cada fila de qi
-    #    → vector de scores de tamaño num_cand
-    scores = qi @ pu  # (num_cand,)
-
-    # 5) Elegir el top-N sin ordenar todo el vector (más eficiente)
-    N = min(N, len(scores))
-    # índices de los N mayores (no ordenados)
-    top_idx = np.argpartition(scores, -N)[-N:]
-    # ordenarlos por score descendente
-    top_idx = top_idx[np.argsort(scores[top_idx])[::-1]]
-
-    # 6) Mapear de vuelta a raw ids
-    rec_repos = [candidatos_raw_filtrados[i] for i in top_idx]
     return rec_repos
 
 
@@ -1570,14 +1095,7 @@ def recomendar_test(
             user_to_idx=args["user_to_idx"],
             repo_to_idx=args["repo_to_idx"],
         )
-    elif recomendador == "suprise":
-        rec = recomendador_surprise_svd_fast(
-            id_user,
-            repos_relevantes,
-            repos_desconocidos,
-            N,
-            surprise_model=args["model"],
-        )
+
     elif recomendador == "embeddings":
         rec = recomendador_nn(id_user, repos_relevantes, repos_desconocidos, N, args)
 
@@ -1592,10 +1110,7 @@ def recomendar_contexto(id_user, id_repo, N=3):
     return recomendador_expansion(id_repo, repos_desconocidos, N)
 
 
-###
-
-
-import time
+### ENTRENAMIENTO Y EVALUACIÓN
 
 
 def cross_validate_recommender(
@@ -1657,15 +1172,6 @@ def run_cv(id_user, recomendador, a={}):
     return scores_folds
 
 
-import pandas as pd
-
-
-import sqlite3
-import numpy as np
-import pandas as pd
-from scipy.sparse import coo_matrix, save_npz, load_npz
-
-
 def cargar_interacciones():
     conn = sqlite3.connect(DATABASE_FILE)
 
@@ -1706,10 +1212,7 @@ def cargar_interacciones():
     return df, user_item, user_to_idx, repo_to_idx
 
 
-import pickle
-from implicit.als import AlternatingLeastSquares
-import os
-
+# ENTRENAMIENTO y test ALS
 os.environ["OPENBLAS_NUM_THREADS"] = "1"  # evita conflicto de threads con ALS
 
 ALS_MODEL_PATH = "als/als_model.pkl"
@@ -1770,16 +1273,6 @@ def entrenar_y_guardar_als(
     return model, user_item, user_to_idx, repo_to_idx
 
 
-def cargar_surprise(path_model="surprise_model.pkl"):
-    with open(path_model, "rb") as f:
-        bundle = pickle.load(f)
-
-    algo = bundle["algo"]
-    trainset = bundle["trainset"]
-
-    return algo, trainset
-
-
 def cargar_modelo_y_matriz(
     model_path=ALS_MODEL_PATH,
     matrix_path=ALS_MATRIX_PATH,
@@ -1821,32 +1314,7 @@ def recomendar_para_usuario(model, user_item, user_to_idx, repo_to_idx, id_user,
     return recomendaciones
 
 
-def als_entrenar_y_probar():
-    # 1) Entrenar y guardar
-    model, user_item, user_to_idx, repo_to_idx = entrenar_y_guardar_als(
-        num_factors=64,
-        reg=0.1,
-        iters=20,
-        num_threads=8,
-    )
-
-    # 2) Elegir un usuario de prueba (por ejemplo el primero de la tabla)
-    ejemplo_id_user = next(iter(user_to_idx.keys()))
-
-    print(f"Probando recomendaciones para usuario {ejemplo_id_user}...")
-    recos = recomendar_para_usuario(
-        model,
-        user_item,
-        user_to_idx,
-        repo_to_idx,
-        id_user=ejemplo_id_user,
-        N=10,
-    )
-
-    for r in recos:
-        print(f"id_repo={r['id_repo']}  score={r['score']:.3f}")
-
-
+# TESTEAR MODELO CON MULTIPROCESAMIENTO
 def test_recomendaciones(recomendadores, args={}):
     print("cargando usarios")
     # id_users = sql_select(
@@ -1873,6 +1341,7 @@ def test_recomendaciones(recomendadores, args={}):
     return resultados
 
 
+# TESTEAR MODELO SECUENCIALMENTE (SIN MULTIPROCESAMIENTO)
 def test_recomendaciones_secuencial(recomendadores, args):
     id_users = sql_select(
         "SELECT id_user FROM user_repo_ratings GROUP BY id_user HAVING COUNT(*) > 200 limit 200;"
@@ -1898,11 +1367,7 @@ def test_recomendaciones_secuencial(recomendadores, args):
     print(resultados)
 
 
-import os
-import json
-import numpy as np
-import pandas as pd
-
+# CARGA DE MODELO NN EMBEDDINGS
 ARTIFACT_DIR = "recommender_artifacts"
 
 
@@ -2002,28 +1467,6 @@ def load_recommender_nn(artifact_dir: str = ARTIFACT_DIR):
 
 
 if __name__ == "__main__":
-
-    def test(id_user):
-        repos_relevantes = repos_interactuados(id_user)
-        # repos_desconocidos = repos_vistos(id_user) + repos_no_vistos(id_user)
-        repos_desconocidos = repos_no_interactuados(id_user, repos_relevantes)
-        random.shuffle(repos_relevantes)
-
-        corte = int(len(repos_relevantes) * 0.8)
-        repos_relevantes_training = repos_relevantes[:corte]
-        repos_relevantes_testing = repos_relevantes[corte:] + repos_desconocidos
-
-        recomendacion = recomendar(
-            id_user, repos_relevantes_training, repos_relevantes_testing, 20
-        )
-
-        relevance_scores = relevancia_repos_interactuados(id_user, recomendacion)
-
-        score = metricas.normalized_discounted_cumulative_gain(relevance_scores)
-        return score
-
-    ###
-
     fn = sys.argv[1]  # nombre de la función
     if fn is None:
         pass
@@ -2031,8 +1474,7 @@ if __name__ == "__main__":
         armar_tabla_ratings()
     elif fn == "test_recomendaciones":
         test_recomendaciones()
-    elif fn == "entrenar_surprise":
-        entrenar_surprise()
+
     elif fn == "entrenar_als":
         entrenar_y_guardar_als(iters=100)
     elif fn == "test_perfiles":
@@ -2044,20 +1486,10 @@ if __name__ == "__main__":
             res = test_recomendaciones(recomendadores=["perfiles"], args=args)
             resultados[f"perfiles_{a}"] = res["perfiles"]
             print(resultados)
-
-    elif fn == "azar":
         test_recomendaciones(recomendadores=["azar"])
     elif fn == "test_embeddings":
         args = load_recommender_nn()
         test_recomendaciones_secuencial(recomendadores=["embeddings"], args=args)
-
-    elif fn == "test_surprise":
-        algo, trainset = cargar_surprise("surprise_model_base.pkl")
-        print("Modelo cargado")
-        args = {
-            "model": algo,
-        }
-        test_recomendaciones(recomendadores=["surprise"], args=args)
 
     elif fn == "test_als":
         print("cargndo modelo")
@@ -2072,39 +1504,6 @@ if __name__ == "__main__":
 
         test_recomendaciones_secuencial(recomendadores=["als"], args=args)
     else:
+        # test de cualquier modelo pasando el nombre de la función
+        # puede ser: azar, top, pares, perfiles, als, embeddings
         test_recomendaciones(recomendadores=[fn], args={})
-
-
-"""
-azar: NDCG global: 0.024801
-top n: NDCG global: 0.041303
-top n mix: 0.07454159763000119
-pares: NDCG global: 0.090835
-perfiles: NDCG global: 0.119593
-
-{'perfiles_0.1': 0.07226180057045234, 
-'perfiles_0.3': 0.08863274468605145, 
-'perfiles_0.5': 0.09793076066214065, 
-'perfiles_0.7': 0.10555087087191754, 
-'perfiles_0.9': 0.09616124578259996}
-
-
-{'perfiles_0.57': 0.10304175212081822, 
-'perfiles_0.59': 0.10243453917876613, 
-'perfiles_0.61': 0.10166145716187641, 
-'perfiles_0.63': 0.10243307224779322}
-
-{'perfiles_0.595': 0.10183993986040979, 
-'perfiles_0.600': 0.10144837835767335, 
-'perfiles_0.605': 0.10141299451529588}
-
-{'perfiles_0.4': 0.12007776988402379, 'perfiles_0.5': 0.12555407701337754, 'perfiles_0.6': 0.13021445770321405, 'perfiles_0.7': 0.13669985237524612, 'perfiles_0.8': 0.14404748364508885}
-
-perfiles: 0.09177359278055562
-acv: 0.060917250372944966
-
-para 200:
-{'embeddings': 0.08237739798366873}
-{'als': 0.08865903947501001}
-{'perfiles': 0.13021445770321408}
-"""
